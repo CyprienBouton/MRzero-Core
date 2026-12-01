@@ -17,6 +17,7 @@ except PackageNotFoundError:
 from .sequence import PulseUsage, Pulse, Repetition, Sequence, chain
 from .phantom.voxel_grid_phantom import VoxelGridPhantom
 from .phantom.custom_voxel_phantom import CustomVoxelPhantom
+from .phantom.dynamic_voxel_phantom import DynamicVoxelPhantom, DynamicSimData
 from .phantom.sim_data import SimData
 from .phantom.brainweb import generate_brainweb_phantoms
 from .phantom.nifti_phantom import (

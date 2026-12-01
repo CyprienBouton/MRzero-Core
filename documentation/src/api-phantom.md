@@ -68,6 +68,7 @@ SimData(PD, T1, T2, T2dash, D, B0, B1, coil_sens, voxel_pos, nyquist, dephasing_
 - `SimData.cuda()`: move data to the GPU
 - `SimData.device` (property): the device of the repetition data
 - `SimData.recover()`: reconstruct the [`VoxelGridPhantom`](#voxelgridphantom) or [`CustomVoxelPhantom`](#customvoxelphantom) that was used to build this `SimData` 
+- `SimData.get_params(rep_index)`: the `T1`, `T2`, `T2dash`, `D` and `B0` maps used for a repetition; the stored maps for static data, interpolated maps for [dynamic phantoms](#dynamicvoxelphantom)
 
 
 ## `VoxelGridPhantom`
@@ -88,6 +89,60 @@ They are indexed `[(channel), x, y, z]`.
 - `VoxelGridPhantom.interpolate()`: Resizing the phantom by using `torch.nn.functional.interpolate(..., mode='trilinear')`
 - `VoxelGridPhantom.plot()`: Plotting all maps of the phantom (center slice)
 - `VoxelGridPhantom.build(PD_threshold)`: Convert this phantom into [`SimData`](#simdata), sparsifying the arrays (flattening and masking where `pd < PD_threshold`)
+
+## `DynamicVoxelPhantom`
+
+A [`VoxelGridPhantom`](#voxelgridphantom) whose `T1`, `T2`, `T2dash`, `D` and `B0` change during the acquisition, for example while a contrast agent (Gd) is injected.
+These maps are stored as frames with the shape `[frame, x, y, z]`, sampled at the times `time_points` (seconds).
+`PD`, `B1`, `coil_sens` and the geometry (`affine`, `size`) are static and work exactly like in [`VoxelGridPhantom`](#voxelgridphantom).
+
+```python
+DynamicVoxelPhantom(PD, T1, T2, T2dash, D, B0, B1, coil_sens, affine, phantom_motion=None, voxel_motion=None, tissue_masks=None, time_points=None)
+```
+
+Each dynamic map is either `[frame, x, y, z]` or a static `[x, y, z]` map, which is used for all frames.
+`time_points` must be strictly increasing and is required as soon as a map has more than one frame.
+
+Building the phantom needs the timing of the simulated sequence: `build(seq)` samples the maps at the start of every repetition, linearly interpolating between the two nearest frames (before the first / after the last time point, the first / last frame is used).
+Within a repetition the parameters are constant.
+The returned `DynamicSimData` is used like [`SimData`](#simdata) by [`compute_graph`](api-simulation.md#compute_graph) (which runs the prepass with the mean T1, T2, T2' and D of every repetition), [`execute_graph`](api-simulation.md#execute_graph) and `isochromat_sim`.
+
+```python
+import torch
+import MRzeroCore as mr0
+
+static = mr0.VoxelGridPhantom.load_mat("numerical_brain_cropped.mat")
+static = static.interpolate(64, 64, 1)
+
+# Gd uptake: R1 = 1/T1 increases by r1 * C(t) in the whole object
+time_points = torch.linspace(0, 300, 31)       # one frame every 10 s
+concentration = 0.5 * (1 - torch.exp(-time_points / 60))  # mmol/l
+r1 = 4.5                                       # relaxivity [1/(s mmol/l)]
+R1 = 1 / static.T1[None] + r1 * concentration[:, None, None, None]
+
+phantom = mr0.DynamicVoxelPhantom(
+    static.PD, 1 / R1, static.T2, static.T2dash, static.D, static.B0,
+    static.B1, static.coil_sens, static.affine, time_points=time_points,
+)
+phantom.plot_dynamic()  # animate the maps
+
+# The sequence starts 30 s after the injection
+data = phantom.build(seq, start_time=30.0)
+graph = mr0.compute_graph(seq, data, 200, 1e-3)
+signal = mr0.execute_graph(graph, seq, data)
+```
+
+- `DynamicVoxelPhantom.build(repetition_times, start_time=0, PD_threshold=1e-6, voxel_shape="sinc")`: convert into `DynamicSimData` for the given `Sequence` (or a tensor with one time per repetition); `start_time` is the start of the sequence on the `time_points` axis
+- `DynamicVoxelPhantom.repetition_times(seq)`: start time of every repetition of `seq`
+- `DynamicVoxelPhantom.load(file_name)` / `save(file_name)`: `.npz` with the same keys as [`VoxelGridPhantom.load`](#voxelgridphantom) plus `time_points`, `affine` and `coil_sens`
+- `DynamicVoxelPhantom.slices(slices)`, `interpolate(x, y, z)`: like [`VoxelGridPhantom`](#voxelgridphantom), applied to all frames
+- `DynamicVoxelPhantom.plot(..., t=0)`: plot all maps of frame `t`
+- `DynamicVoxelPhantom.plot_dynamic(..., delay_frame=0.1, save_gif=False)`: animate the dynamic maps over all frames, optionally saved as GIF; returns the animation
+- `DynamicSimData.get_params(rep_index)`: interpolated `T1`, `T2`, `T2dash`, `D` and `B0` of a repetition (available on every `SimData`, where it returns the static maps)
+
+> [!NOTE]
+> The data is built for one specific sequence: simulating a sequence with a different number of repetitions raises an error.
+> Static maps are broadcast to all frames without copying; `clone()` them before modifying single frames in place.
 
 ## `TissueDict`
 

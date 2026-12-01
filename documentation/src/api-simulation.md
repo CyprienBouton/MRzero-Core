@@ -82,6 +82,9 @@ Returns the computed [`Graph`](#graph).
 | `nyquist` | signal is zero above the Nyquist frequency of the phantom |
 | `size` | used to scale gradients to phantom FOV if the [`Sequence`](api-sequence.md#sequence) sets `normalize_grads=True` |
 
+`T1`, `T2`, `T2dash` and `D` are either a single value or a list with one value per repetition of `seq`.
+The latter is used for [dynamic phantoms](api-phantom.md#dynamicvoxelphantom), whose properties change during the sequence; [`compute_graph`](#compute_graph) does this automatically for `DynamicSimData`.
+
 
 ### `fid_graph`
 

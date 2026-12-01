@@ -94,7 +94,31 @@ impl PyDistribution {
     }
 }
 
-/// compute_graph(seq, t1, t2, t2dash, max_dist_count, min_dist_mag, nyquist, size, normalized_grads)
+/// Extract a tissue parameter given either as a single float (used for all
+/// repetitions) or as a sequence of floats with exactly one value per repetition
+/// (dynamic phantoms, e.g. contrast agent injection).
+fn extract_per_rep(obj: &PyAny, name: &str, rep_count: usize) -> PyResult<Vec<f32>> {
+    if let Ok(value) = obj.extract::<f32>() {
+        return Ok(vec![value; rep_count]);
+    }
+    let values: Vec<f32> = obj.extract().map_err(|_| {
+        pyo3::exceptions::PyTypeError::new_err(format!(
+            "compute_graph: '{}' must be a float or a list of floats (one per repetition)",
+            name
+        ))
+    })?;
+    if values.len() != rep_count {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "compute_graph: '{}' contains {} values, but the sequence has {} repetitions",
+            name,
+            values.len(),
+            rep_count
+        )));
+    }
+    Ok(values)
+}
+
+/// compute_graph(seq, t1, t2, t2dash, d, max_dist_count, min_dist_mag, nyquist, size, normalized_grads, avg_b1_trig)
 /// --
 ///
 /// Computes a graph for the given sequence and parameters.
@@ -104,6 +128,8 @@ impl PyDistribution {
 /// t2: T2 relaxation time [s]
 /// t2dash: T2' dephasing time [s]
 /// d: Diffusion coefficient [10^-3 mm^2/s]
+/// t1, t2, t2dash and d are either a float or a list of floats with one value
+/// per repetition of seq (used for phantoms that change during the sequence).
 /// max_dist_count: Maximum number of + or z distributions simulated
 /// min_dist_mag: Minimum absolute magnetisation of a simulated distributions
 /// nyquist: Frequency cutoff above no signal will be generated
@@ -114,10 +140,10 @@ impl PyDistribution {
 fn compute_graph<'p>(
     py: Python<'p>,
     seq: &PyList,
-    t1: f32,
-    t2: f32,
-    t2dash: f32,
-    d: f32,
+    t1: &PyAny,
+    t2: &PyAny,
+    t2dash: &PyAny,
+    d: &PyAny,
     max_dist_count: usize,
     min_dist_mag: f32,
     nyquist: [f32; 3],
@@ -166,6 +192,17 @@ fn compute_graph<'p>(
         sequence.push(repetition);
     }
 
+    // Tissue parameters, one value per repetition
+    let rep_count = sequence.len();
+    let t1 = extract_per_rep(t1, "T1", rep_count)?;
+    let t2 = extract_per_rep(t2, "T2", rep_count)?;
+    let t2dash = extract_per_rep(t2dash, "T2dash", rep_count)?;
+    // convert to m²/s
+    let d: Vec<f32> = extract_per_rep(d, "D", rep_count)?
+        .into_iter()
+        .map(|d| d * 1e-9)
+        .collect();
+
     println!(
         "Converting Python -> Rust: {} s",
         start.elapsed().as_secs_f32()
@@ -183,10 +220,10 @@ fn compute_graph<'p>(
     };
     let mut graph = comp_graph(
         &sequence,
-        t1,
-        t2,
-        t2dash,
-        d * 1e-9, // convert to m²/s
+        &t1,
+        &t2,
+        &t2dash,
+        &d, // already converted to m²/s
         max_dist_count,
         min_dist_mag,
         nyquist,

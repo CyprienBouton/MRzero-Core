@@ -44,7 +44,9 @@ def execute_graph(graph: Graph,
     seq: Sequence
         Sequence that will be simulated and was used to create :attr:`graph`.
     data: SimData
-        Physical properties of phantom and scanner.
+        Physical properties of phantom and scanner. For dynamic data
+        (:class:`DynamicSimData`), T1, T2, T2', D and B0 are taken from
+        ``data.get_params(rep_index)`` for every repetition.
     min_emitted_signal: float
         Minimum "emitted_signal" metric of a state for it to be measured.
     min_latent_signal: float
@@ -70,6 +72,10 @@ def execute_graph(graph: Graph,
         The measured magnetisation of the specified or all repetition(s).
 
     """
+    if data.is_dynamic:
+        # Dynamic data stores one interpolation entry per repetition
+        data.check_rep_count(len(seq))
+
     # This is a function that maps time to voxel positions.
     # If it is defined, motion is simulated, otherwise the static data.voxel_pos is used
     t0 = 0
@@ -109,9 +115,18 @@ def execute_graph(graph: Graph,
 
     mag_adc = []
     pbar = tqdm(total=len(seq), desc="Calculating repetitions", disable=not print_progress)
-    for dists, rep in zip(graph[1:], seq):
+    for rep_index, (dists, rep) in enumerate(zip(graph[1:], seq)):
         if print_progress:
             pbar.update(1)
+
+        # Tissue parameters of this repetition. Static data returns its maps
+        # unchanged, dynamic data interpolates them at the repetition's time.
+        params = data.get_params(rep_index)
+        rep_T1 = params["T1"]
+        rep_T2 = params["T2"]
+        rep_T2dash = params["T2dash"]
+        rep_D = params["D"]
+        rep_B0 = params["B0"]
 
         angle = torch.as_tensor(rep.pulse.angle)
         phase = torch.as_tensor(rep.pulse.phase)
@@ -166,8 +181,8 @@ def execute_graph(graph: Graph,
         dt = rep.event_time
 
         total_time = rep.event_time.sum()
-        r1 = torch.exp(-total_time / torch.abs(data.T1))
-        r2 = torch.exp(-total_time / torch.abs(data.T2))
+        r1 = torch.exp(-total_time / torch.abs(rep_T1))
+        r2 = torch.exp(-total_time / torch.abs(rep_T2))
 
         # Use the same adc phase for all coils
         adc_rot = torch.exp(1j * rep.adc_phase).unsqueeze(1)
@@ -219,7 +234,7 @@ def execute_graph(graph: Graph,
             # as integrating over exp(-ikr) assumes that kr is a phase in rad
             b = 1/3 * (2 * torch.pi)**2 * dt * (k1**2 + k1*k2 + k2**2).sum(1)
             # shape: events x voxels
-            diffusion = torch.exp(-1e-9 * data.D * torch.cumsum(b, 0)[:, None])
+            diffusion = torch.exp(-1e-9 * rep_D * torch.cumsum(b, 0)[:, None])
 
             # NOTE: We are calculating the signal for samples that are not
             # measured (adc_usage == 0), which is, depending on the sequence,
@@ -240,10 +255,10 @@ def execute_graph(graph: Graph,
                 else:
                     adc_motion_phase = motion_phase
 
-                T2 = torch.exp(-trajectory[adc, 3:] / torch.abs(data.T2))
-                T2dash = torch.exp(-torch.abs(adc_dist_traj[:, 3:]) / torch.abs(data.T2dash))
+                T2 = torch.exp(-trajectory[adc, 3:] / torch.abs(rep_T2))
+                T2dash = torch.exp(-torch.abs(adc_dist_traj[:, 3:]) / torch.abs(rep_T2dash))
                 rot = torch.exp(-2j * np.pi * (
-                    (adc_dist_traj[:, 3:] * data.B0) +
+                    (adc_dist_traj[:, 3:] * rep_B0) +
                     (adc_dist_traj[:, :3] @ data.voxel_pos.T) +
                     adc_motion_phase
                 ))
@@ -271,7 +286,7 @@ def execute_graph(graph: Graph,
                 dist.kt_vec = dist_traj[-1]
             else:  # z or z0
                 k = 2 * torch.pi * torch.linalg.vector_norm(dist.kt_vec[:3])
-                diffusion = torch.exp(-1e-9 * data.D * total_time * k**2)
+                diffusion = torch.exp(-1e-9 * rep_D * total_time * k**2)
                 dist.mag = dist.mag * r1 * diffusion
             if dist.dist_type == 'z0':
                 dist.mag = dist.mag + 1 - r1

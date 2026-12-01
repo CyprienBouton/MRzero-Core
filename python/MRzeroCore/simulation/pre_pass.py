@@ -29,11 +29,17 @@ def compute_graph(
     tissue and union the results with the mean-tissue graph. Omit it, or pass a
     single tissue, and only the mean prepass runs.
 
+    Dynamic phantoms (:class:`DynamicSimData`, built from a
+    :class:`DynamicVoxelPhantom`) change their relaxation during the sequence.
+    For them the mean prepass uses one mean T1, T2, T2' and D per repetition.
+
     Parameters
     ----------
     tissues : dict or str, optional
         Probe set ``{name: {"T1", "T2", "T2dash", "D"}}``, or a NIfTI-phantom
         JSON path (fields ``T2'`` and ``ADC``). There is no built-in table.
+        In a dict, each value may also be a list / 1D tensor with one value
+        per repetition (e.g. the T1 curve of a tissue during contrast uptake).
     threaded : bool
         Run the per-tissue prepasses concurrently. The prepass releases the GIL.
     """
@@ -49,13 +55,18 @@ def compute_graph(
 
 
 def _mean_graph(seq, data, max_state_count, min_state_mag) -> Graph:
-    """The conventional prepass, on the mean relaxation of ``data``."""
+    """The conventional prepass, on the mean relaxation of ``data``.
+
+    For static data these are single floats (unchanged behaviour), for dynamic
+    data one mean value per repetition (see :meth:`SimData.mean_params`).
+    """
+    mean = data.mean_params(len(seq))
     return compute_graph_ext(
         seq,
-        float(torch.mean(data.T1)),
-        float(torch.mean(data.T2)),
-        float(torch.mean(data.T2dash)),
-        float(torch.mean(data.D)),
+        mean["T1"],
+        mean["T2"],
+        mean["T2dash"],
+        mean["D"],
         max_state_count,
         min_state_mag,
         data.nyquist.tolist(),
@@ -66,10 +77,10 @@ def _mean_graph(seq, data, max_state_count, min_state_mag) -> Graph:
 
 def compute_graph_ext(
     seq: Sequence,
-    T1: float,
-    T2: float,
-    T2dash: float,
-    D: float,
+    T1: float | list[float],
+    T2: float | list[float],
+    T2dash: float | list[float],
+    D: float | list[float],
     max_state_count: int = 200,
     min_state_mag: float = 1e-4,
     nyquist: tuple[float, float, float] = (float('inf'), float('inf'), float('inf')),
@@ -82,14 +93,18 @@ def compute_graph_ext(
     ----------
     seq : Sequence
         The sequence that produces the returned PDG
-    T1 : float
+    T1 : float | list[float]
         Simulated T1 relaxation time [s]
-    T2 : float
+    T2 : float | list[float]
         Simulated T2 relaxation time [s]
-    T2' : float
+    T2' : float | list[float]
         Simulated T2' relaxation time [s]
-    D : float
+    D : float | list[float]
         Simulated diffusion coefficient [$10^{-3} mm^2 / s$]
+
+        T1, T2, T2' and D are either one value used for the whole sequence, or
+        a list / 1D tensor with one value per repetition of ``seq`` (dynamic
+        phantoms whose tissue properties change during the acquisition).
     max_state_count : int
         Maximum state count. If more states are produced, the weakest are omitted.
     min_state_mag : float
@@ -116,20 +131,58 @@ def compute_graph_ext(
     if any(rep.pulse.angle > 2*np.pi for rep in seq):
         warn("Some flip angles are > 360°, inhomogeneities produced by extra rotations are ignored by the pre-pass B1 estimation")
 
+    rep_count = len(seq)
     return Graph(_prepass.compute_graph(
         seq,
-        T1, T2, T2dash, D,
+        _per_rep_param(T1, "T1", rep_count),
+        _per_rep_param(T2, "T2", rep_count),
+        _per_rep_param(T2dash, "T2dash", rep_count),
+        _per_rep_param(D, "D", rep_count),
         max_state_count, min_state_mag,
         nyquist, size, seq.normalized_grads,
         avg_b1_trig
     ))
 
 
+def _per_rep_param(value, name: str, rep_count: int) -> float | list[float]:
+    """Convert a prepass tissue parameter into what the Rust prepass accepts.
+
+    Scalars (python numbers, 0D / single element tensors and arrays) become a
+    ``float`` used for every repetition. Everything else is converted into a
+    ``list[float]`` that must contain exactly one value per repetition.
+    """
+    if isinstance(value, (torch.Tensor, np.ndarray)):
+        flat = value.detach().cpu().reshape(-1) if isinstance(value, torch.Tensor) \
+            else value.reshape(-1)
+        if len(flat) == 1:
+            return float(flat[0])
+        values = [float(v) for v in flat.tolist()]
+    elif isinstance(value, (list, tuple)):
+        values = [float(v) for v in value]
+    else:
+        return float(value)
+    if len(values) != rep_count:
+        raise ValueError(
+            f"{name} contains {len(values)} values, but the sequence has "
+            f"{rep_count} repetitions: pass a single value or one per repetition"
+        )
+    return values
+
+
+def _tissue_value(value):
+    """One probe parameter: a float, or one value per repetition."""
+    if isinstance(value, (list, tuple, torch.Tensor, np.ndarray)):
+        return value
+    return float(value)
+
+
 def _tissue_params(source: dict | str) -> dict:
     """``{name: {T1, T2, T2dash, D}}`` from a dict or a NIfTI-phantom JSON path."""
     if isinstance(source, dict):
         return {
-            name: {key: float(p[key]) for key in ("T1", "T2", "T2dash", "D")}
+            name: {
+                key: _tissue_value(p[key]) for key in ("T1", "T2", "T2dash", "D")
+            }
             for name, p in source.items()
         }
     with open(source, encoding="utf-8") as f:
@@ -164,14 +217,8 @@ def _tissue_merged_graph(
     its largest input, which happens when one tissue's prepass fused states
     another kept apart.
     """
-    probes = {
-        "mean": {
-            "T1": float(torch.mean(data.T1)),
-            "T2": float(torch.mean(data.T2)),
-            "T2dash": float(torch.mean(data.T2dash)),
-            "D": float(torch.mean(data.D)),
-        }
-    }
+    # Floats for static data, one value per repetition for dynamic data
+    probes = {"mean": data.mean_params(len(seq))}
     probes.update(tissues)
 
     def one(item):

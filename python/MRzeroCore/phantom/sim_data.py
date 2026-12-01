@@ -82,10 +82,7 @@ class SimData:
         normalize : bool
             If true, applies B0 -= B0.mean(), B1 /= B1.mean(), PD /= PD.sum()
         """
-        if not (PD.shape == T1.shape == T2.shape == T2dash.shape == B0.shape):
-            raise Exception("Mismatch of voxel-data shapes")
-        if not PD.ndim == 1:
-            raise Exception("Data must be 1D (flattened)")
+        self._check_voxel_shapes(PD, T1, T2, T2dash, D, B0)
         if B1.ndim < 2 or B1.shape[1] != PD.numel():
             raise Exception("B1 must have shape [coils, voxel_count]")
         if coil_sens.ndim < 2 or coil_sens.shape[1] != PD.numel():
@@ -112,6 +109,64 @@ class SimData:
 
         self.phantom_motion = phantom_motion
         self.voxel_motion = voxel_motion
+
+    # True for data whose tissue parameters change during the sequence, see
+    # :class:`~MRzeroCore.phantom.dynamic_voxel_phantom.DynamicSimData`.
+    is_dynamic: bool = False
+
+    @staticmethod
+    def _check_voxel_shapes(PD, T1, T2, T2dash, D, B0) -> None:
+        """Validate the shapes of the per-voxel tissue parameters.
+
+        Static data: every map is a flat ``(voxel_count, )`` tensor.
+        Overwritten by :class:`DynamicSimData`, which stores one row per frame.
+        """
+        if not (PD.shape == T1.shape == T2.shape == T2dash.shape == B0.shape):
+            raise Exception("Mismatch of voxel-data shapes")
+        if not PD.ndim == 1:
+            raise Exception("Data must be 1D (flattened)")
+
+    def get_params(self, rep_index: int) -> dict[str, torch.Tensor]:
+        """Return the tissue parameter maps used for the given repetition.
+
+        The main pass (:func:`execute_graph`) calls this once per repetition.
+        For static data the stored maps are returned unchanged (no copy), so
+        the result does not depend on ``rep_index``. Dynamic data (see
+        :class:`DynamicSimData`) interpolates the maps in time instead.
+
+        Parameters
+        ----------
+        rep_index : int
+            Index of the sequence repetition.
+
+        Returns
+        -------
+        dict[str, torch.Tensor]
+            ``(voxel_count, )`` maps with the keys ``"T1"``, ``"T2"``,
+            ``"T2dash"``, ``"D"`` and ``"B0"``.
+        """
+        return {
+            "T1": self.T1,
+            "T2": self.T2,
+            "T2dash": self.T2dash,
+            "D": self.D,
+            "B0": self.B0,
+        }
+
+    def mean_params(self, rep_count: int) -> dict[str, float | list[float]]:
+        """Mean T1, T2, T2' and D used by the (mean tissue) prepass.
+
+        Static data returns one float per parameter, which is exactly what the
+        prepass always used. :class:`DynamicSimData` returns a list with one
+        value per repetition instead. ``rep_count`` is the number of
+        repetitions of the simulated sequence (ignored by static data).
+        """
+        return {
+            "T1": float(torch.mean(self.T1)),
+            "T2": float(torch.mean(self.T2)),
+            "T2dash": float(torch.mean(self.T2dash)),
+            "D": float(torch.mean(self.D)),
+        }
 
     def cuda(self) -> SimData:
         """Move the simulation data to the default CUDA device.

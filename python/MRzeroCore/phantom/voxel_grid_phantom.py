@@ -71,6 +71,45 @@ def center_affine(affine: torch.Tensor, shape) -> torch.Tensor:
     return centered
 
 
+def dephasing_func_for(voxel_shape: Literal["sinc", "box", "point"]):
+    """Return the ``dephasing_func(trajectory, nyquist)`` for a voxel shape.
+
+    Shared by :meth:`VoxelGridPhantom.build` and
+    :meth:`DynamicVoxelPhantom.build`.
+    """
+    if voxel_shape == "box":
+        def dephasing_func(t, n): return sinc(t, 0.5 / n)
+    elif voxel_shape == "sinc":
+        def dephasing_func(t, n): return sigmoid(t, n)
+    elif voxel_shape == "point":
+        def dephasing_func(t, _): return identity(t)
+    else:
+        raise ValueError(f"Unsupported voxel shape '{voxel_shape}'")
+    return dephasing_func
+
+
+def grid_voxel_pos(affine: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """World positions [m] of the voxels selected by ``mask``.
+
+    The voxel indices are mapped by the full ``affine`` (in millimeters,
+    translation included). Returns a ``(voxel_count, 3)`` tensor.
+    """
+    affine = affine.to(mask.device)
+    axes = [
+        torch.arange(n, dtype=torch.float32, device=mask.device)
+        for n in mask.shape
+    ]
+    pos = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1)
+
+    pos_rot = torch.einsum(
+        'ij,xyzj->xyzi',
+        affine[:3, :3] / 1000,
+        pos
+    ) + affine[:3, 3] / 1000
+
+    return pos_rot[mask]
+
+
 def generate_B0_B1(PD):
     # Generate a somewhat plausible B0 and B1 map.
     # Visually fitted to look similar to the numerical_brain_cropped
@@ -200,29 +239,8 @@ class VoxelGridPhantom:
         mask = self.PD > PD_threshold
 
         # Voxel positions are given by the affine, translation included
-        affine = self.affine.to(self.PD.device)
-        axes = [
-            torch.arange(n, dtype=torch.float32, device=self.PD.device)
-            for n in mask.shape
-        ]
-        pos = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1)
-
-        pos_rot = torch.einsum(
-            'ij,xyzj->xyzi',
-            affine[:3, :3] / 1000,
-            pos
-        ) + affine[:3, 3] / 1000
-
-        voxel_pos = pos_rot[mask]
-
-        if voxel_shape == "box":
-            def dephasing_func(t, n): return sinc(t, 0.5 / n)
-        elif voxel_shape == "sinc":
-            def dephasing_func(t, n): return sigmoid(t, n)
-        elif voxel_shape == "point":
-            def dephasing_func(t, _): return identity(t)
-        else:
-            raise ValueError(f"Unsupported voxel shape '{voxel_shape}'")
+        voxel_pos = grid_voxel_pos(self.affine, mask)
+        dephasing_func = dephasing_func_for(voxel_shape)
         
         if not self.tissue_masks:
             self.tissue_masks = {"combined": mask}
@@ -270,6 +288,10 @@ class VoxelGridPhantom:
                 size = torch.tensor(data['FOV'], dtype=torch.float)
             except KeyError:
                 size = torch.tensor([0.192, 0.192, 0.192])
+            try:
+                coil_sens = torch.tensor(data['coil_sens'])
+            except KeyError:
+                coil_sens = torch.ones(1, *PD.shape)
             
             affine = torch.eye(3,4)
             affine[0, 0] = size[0] / PD.shape[0] * 1000
@@ -286,9 +308,13 @@ class VoxelGridPhantom:
             # Add coil-dimension
             B1 = B1[None, ...]
 
+        if coil_sens.ndim == 3:
+            # Add coil-dimension
+            coil_sens = coil_sens[None, ...]
+
         return cls(
             PD, T1, T2, T2dash, D, B0, B1,
-            torch.ones(1, *PD.shape), affine,
+            coil_sens, affine,
             tissue_masks=tissue_masks
         )
 
@@ -543,7 +569,8 @@ class VoxelGridPhantom:
             tissue_masks=resample_masks(self.tissue_masks)
         )
 
-    def plot(self, plot_masks=False, plot_slice="center", time_unit='s', title=None) -> None:
+    def plot(self, plot_masks=False, plot_slice="center", time_unit='s', title=None,
+             display_units=False) -> None:
         """
         Print and plot all data stored in this phantom.
 
@@ -558,7 +585,14 @@ class VoxelGridPhantom:
             Time unit to use for T1, T2, and T2' maps (default: 's'). Supported 's' and 'ms'.
         title : None | str
             Title of the plot if given. Default is None.
+        display_units : bool
+            If True, also show the units of PD, D, B0, B1 and coil sens in the
+            subplot titles (T1, T2 and T2' always show ``time_unit``).
+            Default is False.
         """
+        def label(name: str, unit: str) -> str:
+            return f"{name} ({unit})" if display_units else name
+
         print("VoxelGridPhantom")
         print(f"size = {self.size}")
         # Center slice
@@ -598,7 +632,7 @@ class VoxelGridPhantom:
 
         # Plot the basic maps
         plt.subplot(rows, cols, 1)
-        plt.title("PD")
+        plt.title(label("PD", "a.u."))
         imshow(self.PD[:, :, s], vmin=0)
         plt.colorbar()
 
@@ -618,22 +652,22 @@ class VoxelGridPhantom:
         plt.colorbar()
 
         plt.subplot(rows, cols, 5)
-        plt.title("D")
+        plt.title(label("D", "$10^{-3}$ mm$^2$/s"))
         imshow(self.D[:, :, s], vmin=0)
         plt.colorbar()
 
         plt.subplot(rows, cols, 7)
-        plt.title("B0")
+        plt.title(label("B0", "Hz"))
         imshow(self.B0[:, :, s])
         plt.colorbar()
 
         plt.subplot(rows, cols, 8)
-        plt.title("B1")
+        plt.title(label("B1", "a.u."))
         imshow(torch.abs(self.B1[0, :, :, s]))
         plt.colorbar()
 
         plt.subplot(rows, cols, 9)
-        plt.title("coil sens")
+        plt.title(label("coil sens", "a.u."))
         imshow(torch.abs(self.coil_sens[0, :, :, s]), vmin=0)
         plt.colorbar()
 

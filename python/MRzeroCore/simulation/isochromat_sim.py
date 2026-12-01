@@ -61,6 +61,10 @@ def isochromat_sim(seq: Sequence, data: SimData, spin_count: int,
     torch.Tensor
         Complex tensor with shape (sample_count, coil_count)
     """
+    if data.is_dynamic:
+        # Dynamic data stores one interpolation entry per repetition
+        data.check_rep_count(len(seq))
+
     # RawSimData doesn't store the voxel shape. We could extract it by FFT'ing
     # the dephasing function, if that feature is desired. Until then, we just
     # use the nyquist frequencies, with a special case for ∞ (custom phantoms).
@@ -118,6 +122,9 @@ def isochromat_sim(seq: Sequence, data: SimData, spin_count: int,
         if perfect_spoiling and rep.pulse.usage == PulseUsage.EXCIT:
             spins[:, :, :2] = 0
 
+        # Tissue parameters of this repetition (time dependent for dynamic data)
+        params = data.get_params(r)
+
         spins = flip(spins, rep.pulse.angle, rep.pulse.phase, data.B1)
         rep_sig = torch.zeros((rep.event_count, coil_count),
                               dtype=torch.cfloat, device=data.device)
@@ -132,11 +139,11 @@ def isochromat_sim(seq: Sequence, data: SimData, spin_count: int,
 
         for e in range(rep.event_count):
             spins = spins_start.clone()
-            spins = relax(spins, data.T1, data.T2, time[e])
-            spins = dephase(spins, omega, data.T2dash, time[e])
+            spins = relax(spins, params["T1"], params["T2"], time[e])
+            spins = dephase(spins, omega, params["T2dash"], time[e])
             spins = intravoxel_precess(spins, gradm[e], spin_pos)
 
-            spins = B0_precess(spins, data.B0, time[e])
+            spins = B0_precess(spins, params["B0"], time[e])
             spins = grad_precess(spins, gradm[e], data.voxel_pos)
 
             if rep.adc_usage[e] > 0:

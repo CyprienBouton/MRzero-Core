@@ -77,19 +77,31 @@ pub struct Repetition {
     pub adc_mask: Vec<bool>,
 }
 
+/// Compute the phase distribution graph of `seq`.
+///
+/// The tissue parameters `t1`, `t2`, `t2dash` and `d` are given per
+/// repetition (one value for each element of `seq`), so that phantoms whose
+/// properties change during the acquisition (e.g. contrast agent injection)
+/// can be handled. For a static phantom, every slice simply repeats the same
+/// value. Slices that are not exactly `seq.len()` long are a programming error.
 #[allow(clippy::too_many_arguments)]
 pub fn comp_graph(
     seq: &[Repetition],
-    t1: f32,
-    t2: f32,
-    t2dash: f32,
-    d: f32, // expected to be defined in m²/s
+    t1: &[f32],
+    t2: &[f32],
+    t2dash: &[f32],
+    d: &[f32], // expected to be defined in m²/s
     max_dist_count: usize,
     min_dist_mag: f32,
     nyquist: [f32; 3],
     grad_scale: [f32; 3], // scale gradients to SI if they are normalized
     avg_b1_trig: &[[f32; 3]],
 ) -> Vec<Vec<RcDist>> {
+    assert_eq!(t1.len(), seq.len(), "t1 needs one value per repetition");
+    assert_eq!(t2.len(), seq.len(), "t2 needs one value per repetition");
+    assert_eq!(t2dash.len(), seq.len(), "t2dash needs one value per repetition");
+    assert_eq!(d.len(), seq.len(), "d needs one value per repetition");
+
     // Make precision of state merging dependent on the units used in the seq.
     // For this, we use a fraction of the smallest used step.
     let min_kt_step = [
@@ -128,7 +140,13 @@ pub fn comp_graph(
 
     graph.push(vec![dist_z0.clone()]);
 
-    for rep in seq {
+    for (rep_index, rep) in seq.iter().enumerate() {
+        // Tissue parameters used for this repetition
+        let rep_t1 = t1[rep_index];
+        let rep_t2 = t2[rep_index];
+        let rep_t2dash = t2dash[rep_index];
+        let rep_d = d[rep_index];
+
         {
             let (_dists_p, _dists_z, _dist_z0) = apply_pulse(
                 &dists_p,
@@ -153,7 +171,7 @@ pub fn comp_graph(
         );
 
         // Simulate and measure + states
-        let r2_vec: Vec<f32> = rep.event_time.iter().map(|dt| (-dt / t2).exp()).collect();
+        let r2_vec: Vec<f32> = rep.event_time.iter().map(|dt| (-dt / rep_t2).exp()).collect();
 
         for mut dist in dists_p.iter().map(|d| d.borrow_mut()) {
             for (((r2, gradm), dt), adc) in r2_vec
@@ -182,23 +200,23 @@ pub fn comp_graph(
                         + (k1[2] * k1[2] + k1[2] * k2[2] + k2[2] * k2[2]))
                         as f32;
 
-                dist.mag *= r2 * (-b * d).exp();
+                dist.mag *= r2 * (-b * rep_d).exp();
                 if *adc {
-                    dist.measure(t2dash, nyquist);
+                    dist.measure(rep_t2dash, nyquist);
                 }
             }
         }
 
         // Apply relaxation to z states
         let rep_time: f32 = rep.event_time.iter().sum();
-        let r1 = (-rep_time / t1).exp();
+        let r1 = (-rep_time / rep_t1).exp();
 
         for mut dist in dists_z.iter().map(|d| d.borrow_mut()) {
             use std::f64::consts::TAU;
             let sqr = |x| x * x;
             let k2 = TAU * TAU * (sqr(dist.kt_vec[0]) + sqr(dist.kt_vec[1]) + sqr(dist.kt_vec[2]));
 
-            dist.mag *= r1 * (-d * rep_time * k2 as f32).exp();
+            dist.mag *= r1 * (-rep_d * rep_time * k2 as f32).exp();
         }
         // Z0 has no diffusion because it's not dephased
         dist_z0.borrow_mut().mag *= r1;

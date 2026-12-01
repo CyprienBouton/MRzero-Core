@@ -741,6 +741,15 @@ def imshow(data: Union[np.ndarray, torch.Tensor], *args, **kwargs):
     data as a grid of slices. Also prints x-axis horizontal and y vertiacl.
     
     Assumes data to be indexed [c, x, y, z]"""
+    return plt.imshow(imshow_image(data).T, *args, origin="lower", **kwargs)
+
+
+def imshow_image(data: Union[np.ndarray, torch.Tensor]) -> torch.Tensor:
+    """Return the 2D ``[x, y]`` image that :func:`imshow` displays.
+
+    Applies the same coil combination (4D) and slice tiling (3D) as
+    :func:`imshow`, e.g. to update an existing image with ``set_data(img.T)``
+    in an animation."""
     # Handle negative strides by making a copy if needed
     if isinstance(data, np.ndarray) and data.strides and any(s < 0 for s in data.strides):
         data = data.copy()
@@ -763,7 +772,7 @@ def imshow(data: Union[np.ndarray, torch.Tensor], *args, **kwargs):
             y = ((rows * cols - i - 1) // cols)*tmp.shape[1]
             data[x:x+tmp.shape[0], y:y+tmp.shape[1]] = tmp[:, :, i]
 
-    return plt.imshow(data.T, *args, origin="lower", **kwargs)
+    return data
 
 
 DEFAULT_PHANTOM_URL = "https://github.com/MRsources/MRzero-Core/raw/main/documentation/playground_mr0/numerical_brain_cropped.mat"

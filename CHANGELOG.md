@@ -1,3 +1,9 @@
+- Unreleased
+  - add `DynamicVoxelPhantom` / `DynamicSimData`: phantoms whose T1, T2, T2', D and B0 change during the acquisition (e.g. contrast agent injection). The maps are stored as frames at `time_points` and linearly interpolated at the start of every repetition; `build(seq, start_time=...)` builds the simulation data for a sequence. Supports `load` / `save` (.npz with `affine`), `slices`, `interpolate`, `plot(t=...)` and the animation `plot_dynamic`
+  - the prepass (`compute_graph_ext` and the Rust `compute_graph`) accepts T1, T2, T2' and D either as one float or as a list with one value per repetition; `compute_graph` uses per-repetition means for dynamic data, `tissues` probes can also be per-repetition lists
+  - `execute_graph` and `isochromat_sim` get the tissue parameters of each repetition from the new `SimData.get_params(rep_index)` (static data: unchanged maps, so static phantoms simulate exactly as before)
+  - `VoxelGridPhantom.load` reads `coil_sens` from the .npz file if present; `VoxelGridPhantom.plot(display_units=True)` adds units to all subplot titles
+  - new helpers `util.imshow_image` (the image `util.imshow` displays), `dephasing_func_for` and `grid_voxel_pos` (shared by the voxel grid phantoms)
 - 1.6.1
   - fix: update pulseq-rs to 0.3.1, the phase of the `rf_shims` extension is no longer multiplied by 2π (it is already given in rad)
 - 1.6.0
