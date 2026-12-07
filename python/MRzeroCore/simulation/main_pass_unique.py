@@ -160,17 +160,19 @@ class GridClassSum:
             self.strides.insert(0, s)
             s *= K_d
 
-        grid = torch.zeros(n, grid_size, dtype=torch.complex128, device=device)
-        w = weights.to(torch.complex128) / deapod[:, None]  # voxels x coils
-        rows = inverse[:, None] * self.coils + torch.arange(self.coils, device=device)[None, :]
-        grid.view(-1).index_add_(
-            0, (rows * grid_size + flat[:, None]).reshape(-1), w.reshape(-1)
-        )
-        del w, rows
-        grid = grid.view(n, *K) if K else grid
-        if K:
-            grid = torch.fft.fftn(grid, dim=list(range(1, len(K) + 1)))
-        self.grid = grid.reshape(n, grid_size).to(torch.complex64)
+        # One (class, coil) image at a time: the complex128 FFT of all of
+        # them at once would not fit on the GPU for large grids
+        self.grid = torch.empty(n, grid_size, dtype=torch.complex64, device=device)
+        for c in range(class_count):
+            sel = inverse == c
+            flat_c = flat[sel]
+            for coil in range(self.coils):
+                img = torch.zeros(grid_size, dtype=torch.complex128, device=device)
+                img.index_add_(0, flat_c, weights[sel, coil].to(torch.complex128) / deapod[sel])
+                if K:
+                    img = torch.fft.fftn(img.view(*K)).reshape(-1)
+                self.grid[c * self.coils + coil] = img
+                del img
 
     def _kb(self, u: torch.Tensor) -> torch.Tensor:
         x = (2 * u / self.width) ** 2
