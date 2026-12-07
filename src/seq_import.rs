@@ -310,8 +310,23 @@ pub fn load_pulseq_rs(
     fov_rot: Option<[f64; 4]>,
     soft_delays: Option<HashMap<String, f64>>,
 ) -> PyResult<Py<PyInterpSeq>> {
-    let seq = seq::Sequence::from_file(path)
+    let mut seq = seq::Sequence::from_file(path)
         .map_err(|e| PyValueError::new_err(format!("pulseq-rs parse error: {e}")))?;
+
+    // Pulseq 1.5 ROTATIONS extension: the quaternion maps logical to physical gradients,
+    // G_phys = R(q) G_log (pypulseq `make_rotation` / `rotate_3d`, Sequence.waveforms()).
+    // pulseq-rs composes it into the FOV transform and `Transform::to_grad_transform`
+    // inverts that rotation (correct for the FOV, but it turns the extension into R^T).
+    // Conjugating the quaternion here cancels that inversion for the extension only.
+    for block in seq.blocks.iter_mut() {
+        for ext in block.ext.iter_mut() {
+            if let seq::Extension::Rotation { quat } = ext {
+                quat[1] = -quat[1];
+                quat[2] = -quat[2];
+                quat[3] = -quat[3];
+            }
+        }
+    }
 
     let transform = Transform {
         scale: fov_scale.unwrap_or(1.0),
