@@ -34,23 +34,45 @@ from ..phantom.sim_data import SimData
 from .pre_pass import Graph
 
 
+#: Maps that :class:`DynamicSimData` stores per frame
+_TISSUE_MAPS = ("T1", "T2", "T2dash", "D", "B0")
+
+
+def _map_frames(data: SimData, key: str) -> torch.Tensor:
+    """(frames, voxels) view of a tissue map; one frame for static data.
+
+    A dynamic map whose frames are all identical is reduced to one frame, so
+    that it adds a single column to the class key.
+    """
+    m = getattr(data, key)
+    if not getattr(data, "is_dynamic", False):
+        return m.reshape(1, -1)
+    if bool((m == m[:1]).all()):
+        return m[:1]
+    return m
+
+
 def unique_voxel_classes(data: SimData,
                          initial_mag: torch.Tensor | None = None
                          ) -> tuple[torch.Tensor, torch.Tensor]:
     """Group the voxels of ``data`` by their simulation parameters.
 
     Two voxels are in the same class if T1, T2, T2', D, B0, every B1 channel
-    (and the initial magnetization, if given) are exactly equal.
+    (and the initial magnetization, if given) are exactly equal. For dynamic
+    data (:class:`DynamicSimData`) the maps must be equal in every frame, so
+    that all voxels of a class have the same time course.
 
     Returns
     -------
     params : torch.Tensor
-        (classes, 5 + 2 * B1 channels [+ 2]) float64 tensor, one row per class:
-        T1, T2, T2', D, B0, Re(B1), Im(B1) [, Re(mag0), Im(mag0)]
+        (classes, columns) float64 tensor, one row per class. Columns: the
+        frames of T1, T2, T2', D, B0 (one column each for static data, see
+        :func:`_map_frames` for dynamic data), Re(B1), Im(B1)
+        [, Re(mag0), Im(mag0)]
     inverse : torch.Tensor
         (voxels, ) class index of every voxel
     """
-    cols = [data.T1, data.T2, data.T2dash, data.D, data.B0]
+    cols = [f for key in _TISSUE_MAPS for f in _map_frames(data, key)]
     B1 = data.B1.reshape(data.B1.shape[0], -1)
     cols += [B1.real[i] for i in range(B1.shape[0])]
     cols += [B1.imag[i] for i in range(B1.shape[0])]
@@ -240,8 +262,10 @@ def execute_graph_unique_voxel(graph: Graph,
     default kernel). The speed-up is large when the phantom has few distinct
     tissues, e.g. segmentation based phantoms with B0 = 0 and uniform B1.
 
-    Static phantoms only: dynamic data, motion and ``return_mag_adc`` are not
-    supported.
+    Dynamic data (:class:`DynamicSimData`) is supported: voxels are grouped by
+    their whole time course and the T1, T2, T2', D and B0 of every class are
+    interpolated per repetition like :meth:`DynamicSimData.get_params`.
+    Motion and ``return_mag_adc`` are not supported.
 
     Parameters
     ----------
@@ -262,8 +286,9 @@ def execute_graph_unique_voxel(graph: Graph,
     signal : torch.Tensor
         (ADC samples, coils) simulated signal, as :func:`execute_graph`.
     """
-    if getattr(data, "is_dynamic", False):
-        raise NotImplementedError("execute_graph_unique_voxel does not support dynamic data")
+    dynamic = getattr(data, "is_dynamic", False)
+    if dynamic:
+        data.check_rep_count(len(seq))
     if data.voxel_motion is not None or data.phantom_motion is not None:
         raise NotImplementedError("execute_graph_unique_voxel does not support motion")
 
@@ -272,13 +297,34 @@ def execute_graph_unique_voxel(graph: Graph,
     params, inverse = unique_voxel_classes(data, intitial_mag)
     class_count = params.shape[0]
     b1_count = data.B1.shape[0]
-    T1 = params[:, 0].float()
-    T2 = params[:, 1].float()
-    T2dash = params[:, 2].float()
-    D = params[:, 3].float()
-    B0 = params[:, 4].float()
-    B1_all = torch.complex(params[:, 5:5 + b1_count].T,
-                           params[:, 5 + b1_count:5 + 2 * b1_count].T).to(torch.complex64)
+    # (frames, classes) per tissue map, same column layout as unique_voxel_classes
+    class_frames = {}
+    col = 0
+    for key in _TISSUE_MAPS:
+        n = _map_frames(data, key).shape[0]
+        class_frames[key] = params[:, col:col + n].T.float()
+        col += n
+    B1_all = torch.complex(params[:, col:col + b1_count].T,
+                           params[:, col + b1_count:col + 2 * b1_count].T).to(torch.complex64)
+
+    def class_params(rep_index: int) -> list[torch.Tensor]:
+        """T1, T2, T2', D, B0 of every class for one repetition."""
+        out = []
+        for key in _TISSUE_MAPS:
+            frames = class_frames[key]
+            if frames.shape[0] == 1:
+                out.append(frames[0])
+                continue
+            left = int(data.interp_left[rep_index])
+            right = int(data.interp_right[rep_index])
+            alpha = float(data.interp_alpha[rep_index])
+            if left == right or alpha == 0.0:
+                out.append(frames[left])
+            elif alpha == 1.0:
+                out.append(frames[right])
+            else:
+                out.append(torch.lerp(frames[left], frames[right], alpha))
+        return out
 
     # PD and coil sensitivity are baked into the spatial weights
     weights = data.coil_sens.t().to(torch.cfloat) * torch.abs(data.PD).unsqueeze(1)
@@ -321,9 +367,10 @@ def execute_graph_unique_voxel(graph: Graph,
     graph[0][0].kt_vec = torch.zeros(4, device=device)
 
     pbar = tqdm(total=len(seq), desc="Calculating repetitions", disable=not print_progress)
-    for dists, rep in zip(graph[1:], seq):
+    for rep_index, (dists, rep) in enumerate(zip(graph[1:], seq)):
         if print_progress:
             pbar.update(1)
+        T1, T2, T2dash, D, B0 = class_params(rep_index)
 
         angle = torch.as_tensor(rep.pulse.angle)
         phase = torch.as_tensor(rep.pulse.phase)
